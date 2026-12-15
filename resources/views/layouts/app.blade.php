@@ -80,6 +80,7 @@
         || $safeMenuCheck($activeRole, 'approval_center', 'lock')
         || $safeMenuCheck($activeRole, 'sales_orders', 'approve_l1')
         || $safeMenuCheck($activeRole, 'sales_orders', 'approve_l2')
+        || $safeMenuCheck($activeRole, 'purchase_requisitions', 'approve_l1')
         || str_contains($roleCodeUpper, 'APPROV')
         || str_contains($roleCodeUpper, 'MANAGER')
         || str_contains($roleCodeUpper, 'MGR')
@@ -91,11 +92,14 @@
         ! $activeRole
         || $safeMenuCheck($activeRole, 'sales_orders', 'create')
         || $safeMenuCheck($activeRole, 'sales_orders', 'view')
+        || $safeMenuCheck($activeRole, 'purchase_requisitions', 'create')
+        || $safeMenuCheck($activeRole, 'purchase_requisitions', 'view')
         || $safeMenuCheck($activeRole, 'approval_center', 'view')
         || str_contains($roleCodeUpper, 'SALES')
         || str_contains($roleCodeUpper, 'MKT')
         || str_contains($roleCodeUpper, 'MARKETING')
         || str_contains($roleCodeUpper, 'PPIC')
+        || str_contains($roleCodeUpper, 'PURCHAS')
         || str_contains($roleCodeUpper, 'USER')
         || str_contains($roleCodeUpper, 'STAFF')
         || str_contains($roleCodeUpper, 'OPR')
@@ -117,6 +121,28 @@
         ? route('transaksi.approval.index')
         : url('/transaksi/approval');
 
+    $approvalPrUrl = \Illuminate\Support\Facades\Route::has('transaksi.approval.index')
+        ? route('transaksi.approval.index', ['doc' => 'pr'])
+        : url('/transaksi/approval?doc=pr');
+
+    $initialPendingSoCount = \Illuminate\Support\Facades\Schema::hasTable('sales_orders')
+        ? \App\Models\SalesOrder::where('status', 'pending_approval')->count()
+        : 0;
+
+    $initialPendingProdPrCount = \Illuminate\Support\Facades\Schema::hasTable('purchase_requisitions')
+        ? \App\Models\PurchaseRequisition::where('status', 'pending_approval')->where('pr_type', 'production')->count()
+        : 0;
+
+    $initialPendingNonProdPrCount = \Illuminate\Support\Facades\Schema::hasTable('purchase_requisitions')
+        ? \App\Models\PurchaseRequisition::where('status', 'pending_approval')->where('pr_type', 'non_production')->count()
+        : 0;
+
+    $initialPendingPrCount = $initialPendingProdPrCount + $initialPendingNonProdPrCount;
+
+    $initialUnreadCount = \Illuminate\Support\Facades\Schema::hasTable('approval_notifications')
+        ? \App\Models\ApprovalNotification::where('is_read', false)->count()
+        : 0;
+
     $canSeeApprovalNotif = (bool) ($authUser && ($hasApprovalRole || $hasRequesterRole) && $notifFeedUrl !== '');
 @endphp
 <body
@@ -137,9 +163,14 @@
         notifFeedUrl: @js($notifFeedUrl),
         notifReadUrl: @js($notifReadUrl),
         approvalUrl: @js($approvalIndexUrl),
+        approvalPrUrl: @js($approvalPrUrl),
         csrfToken: '{{ csrf_token() }}',
         bellOpen: false,
-        unreadCount: 0,
+        unreadCount: {{ (int) $initialUnreadCount }},
+        pendingSoCount: {{ (int) $initialPendingSoCount }},
+        pendingPrCount: {{ (int) $initialPendingPrCount }},
+        pendingProdPrCount: {{ (int) $initialPendingProdPrCount }},
+        pendingNonProdPrCount: {{ (int) $initialPendingNonProdPrCount }},
         lastNotifId: 0,
         notifications: [],
         toasts: [],
@@ -173,6 +204,18 @@
                 const data = await res.json();
 
                 this.unreadCount = Number(data.unread_count || 0);
+                if (typeof data.pending_so_count !== 'undefined') {
+                    this.pendingSoCount = Number(data.pending_so_count || 0);
+                }
+                if (typeof data.pending_pr_count !== 'undefined') {
+                    this.pendingPrCount = Number(data.pending_pr_count || 0);
+                }
+                if (typeof data.pending_prod_pr_count !== 'undefined') {
+                    this.pendingProdPrCount = Number(data.pending_prod_pr_count || 0);
+                }
+                if (typeof data.pending_non_prod_pr_count !== 'undefined') {
+                    this.pendingNonProdPrCount = Number(data.pending_non_prod_pr_count || 0);
+                }
                 if (Array.isArray(data.notifications)) {
                     this.notifications = data.notifications.slice(0, 12);
                 }
@@ -220,19 +263,28 @@
                 }
             } catch (_) {}
         },
+        resolveTargetUrl(item) {
+            if (item && item.url) return item.url;
+            if (item && item.module_key === 'purchase_requisitions') {
+                return this.approvalPrUrl || this.approvalUrl;
+            }
+            return this.approvalUrl;
+        },
         async openNotificationItem(item) {
             this.bellOpen = false;
             if (item && item.id && !item.is_read) {
                 await this.markNotificationsRead([item.id]);
             }
-            if (this.approvalUrl && this.approvalUrl !== '#') {
-                window.location.href = this.approvalUrl;
+            const targetUrl = this.resolveTargetUrl(item);
+            if (targetUrl && targetUrl !== '#') {
+                window.location.href = targetUrl;
             }
         },
-        notifDotClass(ev) {
+        notifDotClass(ev, item = null) {
+            if (item && item.is_non_production_pr && ev === 'submitted') return 'bg-amber-500';
             if (ev === 'submitted') return 'bg-amber-400';
             if (ev === 'approved_l1') return 'bg-sky-400';
-            if (ev === 'approved_l2') return 'bg-emerald-400';
+            if (ev === 'approved_l2' || ev === 'approved') return 'bg-emerald-400';
             if (ev === 'locked') return 'bg-indigo-400';
             if (ev === 'rejected' || ev === 'unlocked') return 'bg-rose-400';
             return 'bg-slate-400';
@@ -248,11 +300,17 @@
         <template x-for="toast in toasts" :key="toast.toastId">
             <div class="pointer-events-auto rounded-2xl border border-slate-200 bg-white/95 backdrop-blur-md shadow-xl p-3.5 transition">
                 <div class="flex items-start justify-between gap-2">
-                    <div class="flex items-center gap-2">
-                        <span class="h-2.5 w-2.5 rounded-full bg-indigo-600 animate-ping"></span>
-                        <span class="text-xs font-bold text-slate-900" x-text="toast.title"></span>
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="h-2.5 w-2.5 rounded-full shrink-0 animate-ping" :class="toast.is_non_production_pr ? 'bg-amber-500' : 'bg-indigo-600'"></span>
+                        <span class="text-xs font-bold text-slate-900 truncate" x-text="toast.title"></span>
+                        <span
+                            x-show="toast.pr_type_label"
+                            x-text="toast.pr_type_label"
+                            class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0"
+                            :class="toast.is_non_production_pr ? 'bg-amber-100 text-amber-900' : 'bg-indigo-50 text-indigo-700'"
+                        ></span>
                     </div>
-                    <button type="button" @click="dismissToast(toast.toastId)" class="text-xs text-slate-400 hover:text-slate-700 cursor-pointer">✕</button>
+                    <button type="button" @click="dismissToast(toast.toastId)" class="text-xs text-slate-400 hover:text-slate-700 cursor-pointer shrink-0">✕</button>
                 </div>
                 <p class="mt-1 text-xs text-slate-600" x-text="toast.message"></p>
                 <div class="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
@@ -415,12 +473,20 @@
                                         type="button"
                                         @click="openNotificationItem(n)"
                                         class="w-full text-left px-4 py-3 hover:bg-slate-50 transition flex items-start gap-3 cursor-pointer"
-                                        :class="!n.is_read ? 'bg-indigo-50/40' : ''"
+                                        :class="!n.is_read ? (n.is_non_production_pr ? 'bg-amber-50/45' : 'bg-indigo-50/40') : ''"
                                     >
-                                        <span class="mt-1.5 h-2.5 w-2.5 rounded-full shrink-0" :class="notifDotClass(n.event_type)"></span>
+                                        <span class="mt-1.5 h-2.5 w-2.5 rounded-full shrink-0" :class="notifDotClass(n.event_type, n)"></span>
                                         <div class="min-w-0 flex-1">
                                             <div class="flex items-center justify-between gap-2">
-                                                <span class="text-xs font-semibold text-slate-900 truncate" x-text="n.title"></span>
+                                                <div class="flex items-center gap-1.5 min-w-0">
+                                                    <span class="text-xs font-semibold text-slate-900 truncate" x-text="n.title"></span>
+                                                    <span
+                                                        x-show="n.pr_type_label"
+                                                        x-text="n.pr_type_label"
+                                                        class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0"
+                                                        :class="n.is_non_production_pr ? 'bg-amber-100 text-amber-900' : 'bg-indigo-50 text-indigo-700'"
+                                                    ></span>
+                                                </div>
                                                 <span class="text-[10px] text-slate-400 shrink-0" x-text="n.time_label"></span>
                                             </div>
                                             <div class="text-[11px] font-mono font-semibold text-indigo-700" x-text="n.reference_code"></div>
@@ -433,8 +499,14 @@
                                 </template>
                             </div>
 
-                            <div class="px-4 py-2.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between">
-                                <span class="text-[11px] text-slate-500">Pembaruan otomatis tiap 6 detik</span>
+                            <div class="px-4 py-2.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2">
+                                <a
+                                    href="{{ $approvalPrUrl }}"
+                                    @click="bellOpen = false"
+                                    class="text-xs font-semibold text-amber-700 hover:text-amber-900"
+                                >
+                                    PR (<span x-text="pendingPrCount"></span> · Non-Prod <span x-text="pendingNonProdPrCount"></span>)
+                                </a>
                                 <a
                                     href="{{ $approvalIndexUrl }}"
                                     @click="bellOpen = false"

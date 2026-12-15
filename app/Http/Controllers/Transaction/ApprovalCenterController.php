@@ -2,14 +2,17 @@
 
 namespace App\Http\Controllers\Transaction;
 
+use App\Http\Controllers\Concerns\GuardsReleasedWorkOrders;
 use App\Http\Controllers\Controller;
 use App\Models\ApprovalNotification;
 use App\Models\BomHeader;
 use App\Models\Customer;
 use App\Models\Karyawan;
+use App\Models\PurchaseRequisition;
 use App\Models\SalesOrder;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -19,8 +22,35 @@ use Illuminate\View\View;
 
 class ApprovalCenterController extends Controller
 {
+    use GuardsReleasedWorkOrders;
+
     public function index(Request $request): View
     {
+        $pendingPrs = PurchaseRequisition::query()
+            ->with(['items', 'submittedBy', 'approvedBy'])
+            ->where('status', 'pending_approval')
+            ->orderByDesc('submitted_at')
+            ->orderByDesc('id')
+            ->get();
+
+        $historyPrs = PurchaseRequisition::query()
+            ->with(['items', 'submittedBy', 'approvedBy'])
+            ->where(function ($q) {
+                $q->where('status', 'approved')
+                    ->orWhere(function ($sub) {
+                        $sub->where('status', 'draft')
+                            ->where(function ($r) {
+                                $r->whereNotNull('rejection_reason')
+                                    ->orWhereNotNull('submitted_at');
+                            });
+                    });
+            })
+            ->orderByDesc('approved_at')
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->limit(30)
+            ->get();
+
         $perms = $this->resolvePermissions();
         if (! $perms['view']) {
             abort(403, 'Anda tidak memiliki hak akses untuk membuka halaman Approval.');
@@ -135,6 +165,16 @@ class ApprovalCenterController extends Controller
             ->orderBy('code')
             ->get(['id', 'code', 'name']);
 
+        $pendingPrs = PurchaseRequisition::query()
+            ->with(['items', 'submittedBy'])
+            ->where('status', 'pending_approval')
+            ->orderByDesc('submitted_at')
+            ->orderByDesc('id')
+            ->get();
+
+        $prPerms = $this->resolvePrPermissions();
+        $prNotifications = $this->loadPrNotifications($prPerms);
+
         return view('transaksi.approval.index', compact(
             'orders',
             'counts',
@@ -142,7 +182,12 @@ class ApprovalCenterController extends Controller
             'filters',
             'allowedPerPage',
             'perms',
-            'activeBomSkus'
+            'activeBomSkus',
+            'pendingPrs',
+            'prPerms',
+            'prNotifications',
+            'historyPrs',
+            
         ));
     }
 
@@ -223,6 +268,15 @@ class ApprovalCenterController extends Controller
             return back()->with('error', "Sales Order {$salesOrder->so_number} tidak dapat dikembalikan ke draft pada status {$salesOrder->status_label}.");
         }
 
+        if ($this->hasReleasedWorkOrderForSalesOrder((int) $salesOrder->id)) {
+            $woList = implode(', ', $this->getReleasedWoNumbers((int) $salesOrder->id));
+
+            return back()->with(
+                'error',
+                "Sales Order {$salesOrder->so_number} tidak dapat dikembalikan ke Draft / dibuka kuncinya karena SPK sudah di-release ({$woList})."
+            );
+        }
+
         $validated = $request->validate([
             'rejection_reason' => ['required', 'string', 'min:3', 'max:255'],
         ], [
@@ -251,6 +305,47 @@ class ApprovalCenterController extends Controller
         );
 
         return back()->with('success', "Sales Order {$salesOrder->so_number} dikembalikan ke status Draft dengan catatan revisi.");
+    }
+
+    public function unlock(SalesOrder $salesOrder): RedirectResponse
+    {
+        $perms = $this->resolvePermissions();
+        if (! $perms['lock']) {
+            abort(403, 'Anda tidak memiliki hak untuk membuka kunci (Unlock) Sales Order / Approval.');
+        }
+
+        if ($salesOrder->status !== 'locked') {
+            return back()->with('error', "Sales Order {$salesOrder->so_number} tidak sedang terkunci.");
+        }
+
+        if ($this->hasReleasedWorkOrderForSalesOrder((int) $salesOrder->id)) {
+            $woList = implode(', ', $this->getReleasedWoNumbers((int) $salesOrder->id));
+
+            return back()->with(
+                'error',
+                "Buka kunci approval & SO {$salesOrder->so_number} tidak dapat dilakukan karena SPK sudah di-release ({$woList})."
+            );
+        }
+
+        $salesOrder->update([
+            'status' => 'draft',
+            'approved_l1_at' => null,
+            'approved_l1_by_karyawan_id' => null,
+            'approved_l2_at' => null,
+            'approved_l2_by_karyawan_id' => null,
+            'locked_at' => null,
+            'locked_by_karyawan_id' => null,
+        ]);
+
+        $this->recordApprovalNotification(
+            $salesOrder,
+            'unlocked',
+            'Kunci SO & Approval Dibuka',
+            "Kunci SO {$salesOrder->so_number} dibuka kembali menjadi Draft.",
+            'draft'
+        );
+
+        return back()->with('success', "Kunci Sales Order {$salesOrder->so_number} dibuka kembali menjadi Draft.");
     }
 
     public function lock(SalesOrder $salesOrder): RedirectResponse
@@ -389,6 +484,336 @@ class ApprovalCenterController extends Controller
         }
 
         return back()->with('success', $message);
+    }
+
+    /**
+     * Approval Atasan 1 Tahap Purchase Requisition dari Approval Center + update status material WO.
+     */
+    public function approvePr(PurchaseRequisition $purchaseRequisition): RedirectResponse
+    {
+        $prPerms = $this->resolvePrPermissions();
+        if (! $prPerms['approve_l1']) {
+            abort(403, 'Anda tidak memiliki hak Approval Atasan (Tahap 1) untuk Purchase Requisition.');
+        }
+
+        if ($purchaseRequisition->status !== 'pending_approval') {
+            return back()->with('error', "PR {$purchaseRequisition->pr_number} tidak sedang menunggu approval di Approval Center.");
+        }
+
+        $actorId = $this->currentKaryawanId();
+
+        DB::transaction(function () use ($purchaseRequisition, $actorId) {
+            $purchaseRequisition->update([
+                'status' => 'approved',
+                'approved_at' => now(),
+                'approved_by_karyawan_id' => $actorId,
+                'rejection_reason' => null,
+            ]);
+
+            $this->syncWorkOrderMaterialStatus($purchaseRequisition, 'pr_approved');
+        });
+
+        $this->recordPrNotification(
+            $purchaseRequisition,
+            'approved',
+            "PR Disetujui ({$purchaseRequisition->pr_number})",
+            "PR {$purchaseRequisition->pr_number} disetujui di Approval Center; status kebutuhan material WO diperbarui menjadi PR Approved.",
+            'REQUESTER',
+            $purchaseRequisition->submitted_by_karyawan_id
+        );
+
+        return back()->with('success', "PR {$purchaseRequisition->pr_number} disetujui dan status kebutuhan material Work Order diperbarui.");
+    }
+
+    /**
+     * Kembalikan Purchase Requisition ke Draft dari Approval Center dengan catatan revisi.
+     */
+    public function rejectPr(Request $request, PurchaseRequisition $purchaseRequisition): RedirectResponse
+    {
+        $prPerms = $this->resolvePrPermissions();
+        if (! $prPerms['approve_l1']) {
+            abort(403, 'Anda tidak memiliki hak mengembalikan Purchase Requisition untuk revisi.');
+        }
+
+        if ($purchaseRequisition->status !== 'pending_approval') {
+            return back()->with('error', "PR {$purchaseRequisition->pr_number} tidak sedang menunggu approval di Approval Center.");
+        }
+
+        $validated = $request->validate([
+            'rejection_reason' => ['required', 'string', 'min:3', 'max:200'],
+        ], [
+            'rejection_reason.required' => 'Alasan pengembalian / revisi PR wajib diisi.',
+        ]);
+
+        $cleanReason = trim((string) $validated['rejection_reason']);
+        $actorName = $this->currentActorName();
+
+        DB::transaction(function () use ($purchaseRequisition, $cleanReason, $actorName) {
+            $purchaseRequisition->update([
+                'status' => 'draft',
+                'approved_at' => null,
+                'approved_by_karyawan_id' => null,
+                'rejection_reason' => mb_substr('[' . now()->format('d/m/Y H:i') . " - {$actorName}] {$cleanReason}", 0, 255),
+            ]);
+
+            $this->syncWorkOrderMaterialStatus($purchaseRequisition, 'pending_pr');
+        });
+
+        $this->recordPrNotification(
+            $purchaseRequisition,
+            'rejected',
+            "Revisi PR ({$purchaseRequisition->pr_number})",
+            "PR {$purchaseRequisition->pr_number} dikembalikan ke Draft: {$cleanReason}",
+            'REQUESTER',
+            $purchaseRequisition->submitted_by_karyawan_id
+        );
+
+        return back()->with('success', "PR {$purchaseRequisition->pr_number} dikembalikan ke status Draft untuk revisi.");
+    }
+
+    private function syncWorkOrderMaterialStatus(PurchaseRequisition $pr, string $targetMaterialStatus): void
+    {
+        if ($pr->pr_type !== 'production') {
+            return;
+        }
+
+        $woTable = collect([
+            'work_order_materials',
+            'work_order_items',
+            'wo_materials',
+            'wo_items',
+        ])->first(fn (string $t): bool => Schema::hasTable($t));
+
+        $woHeaderTable = collect([
+            'work_orders',
+            'wo_headers',
+        ])->first(fn (string $t): bool => Schema::hasTable($t));
+
+        if (! $woTable && ! $woHeaderTable) {
+            return;
+        }
+
+        $pr->loadMissing('items');
+        $skus = $pr->items
+            ->pluck('item_sku')
+            ->filter()
+            ->map(fn ($s) => strtoupper(trim((string) $s)))
+            ->unique()
+            ->values();
+
+        if ($woTable) {
+            $cols = Schema::getColumnListing($woTable);
+            $hasCol = static fn (string $c): bool => in_array($c, $cols, true);
+
+            $statusCol = collect(['material_status', 'requirement_status', 'pr_status', 'status'])
+                ->first(fn (string $c): bool => $hasCol($c));
+
+            if ($statusCol) {
+                $updateData = [$statusCol => $targetMaterialStatus];
+
+                if ($hasCol('purchase_requisition_id')) {
+                    $updateData['purchase_requisition_id'] = $pr->id;
+                }
+                if ($hasCol('pr_number')) {
+                    $updateData['pr_number'] = $pr->pr_number;
+                }
+                if ($hasCol('pr_approved_at')) {
+                    $updateData['pr_approved_at'] = $targetMaterialStatus === 'pr_approved' ? now() : null;
+                }
+                if ($hasCol('updated_at')) {
+                    $updateData['updated_at'] = now();
+                }
+
+                $query = DB::table($woTable);
+
+                if ($pr->sales_order_id && $hasCol('sales_order_id')) {
+                    $query->where('sales_order_id', $pr->sales_order_id);
+                } elseif ($pr->sales_order_id && $woHeaderTable && $hasCol('work_order_id')) {
+                    $woHeaderCols = Schema::getColumnListing($woHeaderTable);
+                    if (in_array('sales_order_id', $woHeaderCols, true)) {
+                        $woIds = DB::table($woHeaderTable)
+                            ->where('sales_order_id', $pr->sales_order_id)
+                            ->pluck('id');
+                        if ($woIds->isNotEmpty()) {
+                            $query->whereIn('work_order_id', $woIds);
+                        }
+                    }
+                }
+
+                $skuCol = collect(['material_sku', 'item_sku', 'component_sku', 'sku'])
+                    ->first(fn (string $c): bool => $hasCol($c));
+
+                if ($skuCol && $skus->isNotEmpty()) {
+                    $query->whereIn(DB::raw("UPPER({$skuCol})"), $skus->all());
+                }
+
+                $query->update($updateData);
+            }
+        }
+
+        if (! $woTable && $woHeaderTable && $pr->sales_order_id) {
+            $hCols = Schema::getColumnListing($woHeaderTable);
+            $hasHCol = static fn (string $c): bool => in_array($c, $hCols, true);
+            $hStatusCol = collect(['material_status', 'requirement_status', 'pr_status'])
+                ->first(fn (string $c): bool => $hasHCol($c));
+
+            if ($hStatusCol && $hasHCol('sales_order_id')) {
+                $hUpdate = [$hStatusCol => $targetMaterialStatus];
+                if ($hasHCol('pr_number')) {
+                    $hUpdate['pr_number'] = $pr->pr_number;
+                }
+                if ($hasHCol('updated_at')) {
+                    $hUpdate['updated_at'] = now();
+                }
+
+                DB::table($woHeaderTable)
+                    ->where('sales_order_id', $pr->sales_order_id)
+                    ->update($hUpdate);
+            }
+        }
+    }
+
+    private function recordPrNotification(
+        PurchaseRequisition $pr,
+        string $eventType,
+        string $title,
+        string $message,
+        ?string $targetStage = null,
+        ?int $recipientKaryawanId = null
+    ): void {
+        $actorId = $this->currentKaryawanId();
+        $actorName = $this->currentActorName();
+
+        if (Schema::hasTable('approval_notifications')) {
+            $payload = [
+                'module_key' => 'purchase_requisitions',
+                'reference_type' => PurchaseRequisition::class,
+                'reference_id' => $pr->id,
+                'reference_code' => $pr->pr_number,
+                'event_type' => $eventType,
+                'title' => $title,
+                'message' => mb_substr($message, 0, 255),
+                'target_stage' => $targetStage,
+                'actor_name' => $actorName,
+                'actor_karyawan_id' => $actorId,
+                'is_read' => false,
+            ];
+            if (Schema::hasColumn('approval_notifications', 'requester_id')) {
+                $payload['requester_id'] = $recipientKaryawanId ?? $pr->submitted_by_karyawan_id ?? $actorId;
+            }
+            ApprovalNotification::create($payload);
+        }
+
+        if (Schema::hasTable('purchase_requisition_notifications')) {
+            DB::table('purchase_requisition_notifications')->insert([
+                'purchase_requisition_id' => $pr->id,
+                'pr_number' => $pr->pr_number,
+                'event_type' => $eventType,
+                'title' => $title,
+                'message' => mb_substr($message, 0, 255),
+                'target_role' => $targetStage ?? 'REQUESTER',
+                'recipient_user_id' => null,
+                'recipient_karyawan_id' => $recipientKaryawanId ?? $pr->submitted_by_karyawan_id,
+                'actor_user_id' => $actorId,
+                'actor_name' => mb_substr($actorName, 0, 120),
+                'route_url' => route('transaksi.purchase-requisitions.index'),
+                'is_read' => 0,
+                'read_at' => null,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        }
+    }
+
+    private function loadPrNotifications(array $prPerms): array
+    {
+        if (Schema::hasTable('purchase_requisition_notifications')) {
+            $currentKarId = $this->currentKaryawanId();
+            $canApprove = ! empty($prPerms['approve_l1']);
+
+            $baseQuery = DB::table('purchase_requisition_notifications')
+                ->where(function ($q) use ($currentKarId, $canApprove) {
+                    if ($canApprove) {
+                        $q->orWhere('target_role', 'APPROVER_L1');
+                    }
+                    if ($currentKarId) {
+                        $q->orWhere('recipient_karyawan_id', $currentKarId);
+                    }
+                    if (! $canApprove && ! $currentKarId) {
+                        $q->where('id', '>', 0);
+                    }
+                });
+
+            $unreadCount = (clone $baseQuery)->where('is_read', 0)->count();
+
+            $items = (clone $baseQuery)
+                ->orderBy('is_read')
+                ->orderByDesc('id')
+                ->limit(8)
+                ->get()
+                ->map(function ($row) {
+                    return (object) [
+                        'id' => (int) $row->id,
+                        'event_type' => (string) $row->event_type,
+                        'title' => (string) $row->title,
+                        'message' => (string) $row->message,
+                        'actor_name' => (string) ($row->actor_name ?? 'Sistem'),
+                        'is_read' => (bool) $row->is_read,
+                        'created_at' => $row->created_at ? Carbon::parse($row->created_at) : null,
+                    ];
+                });
+
+            return [
+                'items' => $items,
+                'unread_count' => $unreadCount,
+            ];
+        }
+
+        if (Schema::hasTable('approval_notifications')) {
+            $baseQuery = ApprovalNotification::query()->where('module_key', 'purchase_requisitions');
+            $unreadCount = (clone $baseQuery)->where('is_read', false)->count();
+            $items = (clone $baseQuery)
+                ->orderBy('is_read')
+                ->orderByDesc('id')
+                ->limit(8)
+                ->get()
+                ->map(function ($row) {
+                    return (object) [
+                        'id' => (int) $row->id,
+                        'event_type' => (string) $row->event_type,
+                        'title' => (string) $row->title,
+                        'message' => (string) $row->message,
+                        'actor_name' => (string) ($row->actor_name ?? 'Sistem'),
+                        'is_read' => (bool) $row->is_read,
+                        'created_at' => $row->created_at ? Carbon::parse($row->created_at) : null,
+                    ];
+                });
+
+            return [
+                'items' => $items,
+                'unread_count' => $unreadCount,
+            ];
+        }
+
+        return [
+            'items' => collect(),
+            'unread_count' => 0,
+        ];
+    }
+
+    private function resolvePrPermissions(): array
+    {
+        $user = Auth::user();
+        if (! $user || ! method_exists($user, 'hasMenuAccess')) {
+            return [
+                'approve_l1' => true,
+            ];
+        }
+
+        return [
+            'approve_l1' => $user->hasMenuAccess('purchase_requisitions', 'approve_l1')
+                || $user->hasMenuAccess('approval_center', 'approve_l1'),
+        ];
     }
 
     private function recordApprovalNotification(

@@ -184,4 +184,8 @@ class SalesOrder extends Model
     {
         return $this->status === 'draft';
     }
+    public function workOrders(): \Illuminate\Database\Eloquent\Relations\HasMany
+    {
+        return $this->hasMany(WorkOrder::class);
+    }
 }

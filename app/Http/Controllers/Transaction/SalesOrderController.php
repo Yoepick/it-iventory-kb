@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Transaction;
 
+use App\Http\Controllers\Concerns\GuardsReleasedWorkOrders;
 use App\Http\Controllers\Controller;
 use App\Models\ApprovalNotification;
 use App\Models\BomHeader;
@@ -32,6 +33,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SalesOrderController extends Controller
 {
+    use GuardsReleasedWorkOrders;
+
     public function index(Request $request): View
     {
         $this->authorizeMenuAction('view');
@@ -488,6 +491,15 @@ class SalesOrderController extends Controller
             return back()->with('error', "Sales Order {$salesOrder->so_number} tidak dapat dikembalikan ke Draft pada status {$salesOrder->status_label}.");
         }
 
+        if ($this->hasReleasedWorkOrderForSalesOrder((int) $salesOrder->id)) {
+            $woList = implode(', ', $this->getReleasedWoNumbers((int) $salesOrder->id));
+
+            return back()->with(
+                'error',
+                "Sales Order {$salesOrder->so_number} tidak dapat dikembalikan ke Draft karena SPK sudah di-release ({$woList})."
+            );
+        }
+
         $reason = trim((string) $request->input('rejection_reason', 'Dikembalikan ke Draft untuk revisi'));
         $actorName = $this->currentActorName();
         $formattedReason = '[' . now()->format('d/m/Y H:i') . " - {$actorName}] {$reason}";
@@ -546,6 +558,15 @@ class SalesOrderController extends Controller
 
         if ($salesOrder->status !== 'locked') {
             return back()->with('error', "Sales Order {$salesOrder->so_number} tidak sedang terkunci.");
+        }
+
+        if ($this->hasReleasedWorkOrderForSalesOrder((int) $salesOrder->id)) {
+            $woList = implode(', ', $this->getReleasedWoNumbers((int) $salesOrder->id));
+
+            return back()->with(
+                'error',
+                "Sales Order {$salesOrder->so_number} tidak dapat dibuka kuncinya (Unlock) karena SPK sudah di-release ({$woList})."
+            );
         }
 
         $salesOrder->update([

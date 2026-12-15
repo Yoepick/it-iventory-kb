@@ -162,7 +162,7 @@
         }
     }"
     @keydown.escape.window="roleModalOpen = false; linkModalOpen = false; employeesModalOpen = false"
-    class="space-y-6"
+    class="py-6 px-6 lg:px-8 w-ful"
 >
     {{-- Validasi Error --}}
     @if ($errors->any())

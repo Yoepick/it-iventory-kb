@@ -30,6 +30,21 @@
         };
     }
 
+    $serverPendingSo = \Illuminate\Support\Facades\Schema::hasTable('sales_orders')
+        ? \App\Models\SalesOrder::where('status', 'pending_approval')->count()
+        : 0;
+
+    $serverPendingPr = \Illuminate\Support\Facades\Schema::hasTable('purchase_requisitions')
+        ? \App\Models\PurchaseRequisition::where('status', 'pending_approval')->count()
+        : 0;
+
+    $serverUnreadNotif = \Illuminate\Support\Facades\Schema::hasTable('approval_notifications')
+        ? \App\Models\ApprovalNotification::where('is_read', false)->count()
+        : 0;
+
+    $fallbackApprovalCount = (int) max($serverPendingSo + $serverPendingPr, $serverUnreadNotif);
+    $fallbackPrCount = (int) $serverPendingPr;
+
     $menuGroups = [
         [
             'key' => 'master',
@@ -49,6 +64,7 @@
                 ['menu_key' => 'departments', 'label' => 'Master Departemen & Jabatan', 'route' => 'master.departments.index', 'badge' => null],
                 ['menu_key' => 'roles', 'label' => 'Master Role & Akses', 'route' => 'master.roles.index', 'badge' => null],
                 ['menu_key' => 'non_production_items', 'label' => 'Master Barang Non-Produksi', 'route' => 'master.non-production-items.index', 'badge' => null],
+                ['menu_key' => 'production_lines', 'label' => 'Master Lini Produksi', 'route' => 'master.production-lines.index', 'badge' => null],
             ],
         ],
         [
@@ -59,6 +75,8 @@
                 ['menu_key' => 'sales_orders', 'label' => 'Sales Order (SO)', 'route' => 'transaksi.sales-orders.index', 'badge' => 'SO'],
                 ['menu_key' => 'purchase_orders', 'label' => 'Purchase Order (PO)', 'route' => 'transaksi.purchase-orders.index', 'badge' => 'PO'],
                 ['menu_key' => 'approval_center', 'label' => 'Approval Center', 'route' => 'transaksi.approval.index', 'badge' => 'APP', 'is_approval' => true],
+                ['menu_key' => 'work_orders', 'label' => 'Work Order (SPK)', 'route' => 'transaksi.work-orders.index', 'badge' => 'WO'],
+                ['menu_key' => 'purchase_requisitions', 'label' => 'Purchase Requisition (PR)', 'route' => 'transaksi.purchase-requisitions.index', 'badge' => 'PR', 'is_pr' => true],
                 ['menu_key' => 'grn', 'label' => 'Penerimaan (GRN)', 'route' => 'transaksi.grn.index', 'badge' => 'IN'],
                 ['menu_key' => 'do', 'label' => 'Pengeluaran (DO)', 'route' => 'transaksi.do.index', 'badge' => 'OUT'],
             ],
@@ -127,6 +145,7 @@
 
         @foreach ($menuGroups as $group)
             @php
+                $groupKey = $group['key'];
                 $visibleItems = collect($group['items'])
                     ->filter(fn ($item) => $resolveCanSeeMenu($item['menu_key'] ?? null))
                     ->values();
@@ -136,13 +155,13 @@
                 <div class="pt-1">
                     <button
                         type="button"
-                        @click="openGroups['{{ $group['key'] }}'] = !openGroups['{{ $group['key'] }}']"
+                        @click="openGroups['{{ $groupKey }}'] = !openGroups['{{ $groupKey }}']"
                         class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold uppercase tracking-wider transition cursor-pointer {{ $group['active'] ? 'text-indigo-300 bg-slate-800/70' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40' }}"
                     >
                         <span x-show="!sidebarCollapsed" class="truncate">{{ $group['label'] }}</span>
                         <svg
                             x-show="!sidebarCollapsed"
-                            :class="openGroups['{{ $group['key'] }}'] ? 'rotate-180' : ''"
+                            :class="openGroups['{{ $groupKey }}'] ? 'rotate-180' : ''"
                             class="w-4 h-4 transition-transform shrink-0"
                             fill="none"
                             stroke="currentColor"
@@ -154,7 +173,7 @@
                     </button>
 
                     <div
-                        x-show="openGroups['{{ $group['key'] }}'] && !sidebarCollapsed"
+                        x-show="openGroups['{{ $groupKey }}'] && !sidebarCollapsed"
                         x-cloak
                         class="mt-1 space-y-1 pl-2"
                     >
@@ -164,6 +183,7 @@
                                 $isActive = request()->routeIs($item['route']) || request()->routeIs($pattern);
                                 $href = \Illuminate\Support\Facades\Route::has($item['route']) ? route($item['route']) : '#';
                                 $isApprovalItem = ! empty($item['is_approval']);
+                                $isPrItem = ! empty($item['is_pr']);
                             @endphp
                             <a
                                 href="{{ $href }}"
@@ -173,12 +193,24 @@
                                 <span class="flex items-center gap-1.5 shrink-0">
                                     @if ($isApprovalItem)
                                         <span
-                                            x-show="notifEnabled && unreadCount > 0"
+                                            x-show="Math.max((Number(pendingSoCount || 0) + Number(pendingPrCount || 0)), Number(unreadCount || 0), {{ $fallbackApprovalCount }}) > 0"
                                             x-cloak
-                                            x-text="unreadCount"
+                                            x-text="Math.max((Number(pendingSoCount || 0) + Number(pendingPrCount || 0)), Number(unreadCount || 0), {{ $fallbackApprovalCount }}) > 99 ? '99+' : Math.max((Number(pendingSoCount || 0) + Number(pendingPrCount || 0)), Number(unreadCount || 0), {{ $fallbackApprovalCount }})"
+                                            title="Antrean & Notifikasi Approval Center"
                                             class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500 text-white"
                                         ></span>
                                     @endif
+
+                                    @if ($isPrItem)
+                                        <span
+                                            x-show="Math.max(Number(pendingPrCount || 0), {{ $fallbackPrCount }}) > 0"
+                                            x-cloak
+                                            x-text="Math.max(Number(pendingPrCount || 0), {{ $fallbackPrCount }}) > 99 ? '99+' : Math.max(Number(pendingPrCount || 0), {{ $fallbackPrCount }})"
+                                            title="Purchase Requisition menunggu approval"
+                                            class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950"
+                                        ></span>
+                                    @endif
+
                                     @if (!empty($item['badge']))
                                         <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
                                             {{ $item['badge'] }}

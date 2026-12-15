@@ -11,6 +11,7 @@
     $baseCurrency = optional($currencies->firstWhere('is_base', true))->code ?? optional($currencies->first())->code ?? 'USD';
     $firstBc = optional($bcDocs->firstWhere('code', 'BC 3.0'))->code ?? optional($bcDocs->first())->code ?? '';
     $todayDate = now()->toDateString();
+    $releasedWoMap = $releasedWoBySo ?? [];
 @endphp
 
 <div
@@ -567,6 +568,11 @@
                     </thead>
                     <tbody class="divide-y divide-slate-100">
                         @forelse ($salesOrders as $so)
+                            @php
+                                $releasedWos = $releasedWoMap[$so->id] ?? [];
+                                $hasReleasedWo = count($releasedWos) > 0;
+                                $releasedWoText = implode(', ', $releasedWos);
+                            @endphp
                             <tr class="hover:bg-slate-50/70 align-top">
                                 <td class="py-3 px-4 whitespace-nowrap">
                                     <div class="font-mono text-xs font-bold text-slate-900">{{ $so->so_number }}</div>
@@ -652,6 +658,13 @@
                                     <span class="inline-flex px-2.5 py-0.5 rounded-full font-semibold {{ $badgeClass }}">
                                         {{ $so->status_label }}
                                     </span>
+                                    @if ($hasReleasedWo)
+                                        <div class="mt-1">
+                                            <span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
+                                                SPK Released: {{ $releasedWoText }}
+                                            </span>
+                                        </div>
+                                    @endif
                                     <div class="mt-1 space-y-0.5 text-[11px] text-slate-500">
                                         <div>
                                             1. Appr. Marketing:
@@ -769,20 +782,31 @@
                                             @endif
 
                                             @if ($permissions['approve_l1'] || $permissions['approve_l2'])
-                                                <form
-                                                    method="POST"
-                                                    action="{{ route('transaksi.sales-orders.reject-to-draft', $so) }}"
-                                                    onsubmit="return confirm('Kembalikan SO {{ $so->so_number }} ke Draft untuk revisi?')"
-                                                    class="inline"
-                                                >
-                                                    @csrf
+                                                @if ($hasReleasedWo)
                                                     <button
-                                                        type="submit"
-                                                        class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                                        type="button"
+                                                        disabled
+                                                        title="Tidak dapat revisi ke Draft: SPK sudah di-release ({{ $releasedWoText }})"
+                                                        class="px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
                                                     >
-                                                        Revisi
+                                                        Revisi Terkunci
                                                     </button>
-                                                </form>
+                                                @else
+                                                    <form
+                                                        method="POST"
+                                                        action="{{ route('transaksi.sales-orders.reject-to-draft', $so) }}"
+                                                        onsubmit="return confirm('Kembalikan SO {{ $so->so_number }} ke Draft untuk revisi?')"
+                                                        class="inline"
+                                                    >
+                                                        @csrf
+                                                        <button
+                                                            type="submit"
+                                                            class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                                        >
+                                                            Revisi
+                                                        </button>
+                                                    </form>
+                                                @endif
                                             @endif
                                         @elseif ($so->status === 'approved')
                                             @if ($permissions['lock'])
@@ -803,36 +827,58 @@
                                             @endif
 
                                             @if ($permissions['approve_l1'] || $permissions['approve_l2'])
+                                                @if ($hasReleasedWo)
+                                                    <button
+                                                        type="button"
+                                                        disabled
+                                                        title="Tidak dapat revisi ke Draft: SPK sudah di-release ({{ $releasedWoText }})"
+                                                        class="px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                                                    >
+                                                        Revisi Terkunci
+                                                    </button>
+                                                @else
+                                                    <form
+                                                        method="POST"
+                                                        action="{{ route('transaksi.sales-orders.reject-to-draft', $so) }}"
+                                                        onsubmit="return confirm('Kembalikan SO {{ $so->so_number }} ke Draft untuk revisi?')"
+                                                        class="inline"
+                                                    >
+                                                        @csrf
+                                                        <button
+                                                            type="submit"
+                                                            class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                                        >
+                                                            Revisi
+                                                        </button>
+                                                    </form>
+                                                @endif
+                                            @endif
+                                        @elseif ($so->status === 'locked' && $permissions['lock'])
+                                            @if ($hasReleasedWo)
+                                                <button
+                                                    type="button"
+                                                    disabled
+                                                    title="Buka kunci SO ditolak: SPK sudah di-release ({{ $releasedWoText }})"
+                                                    class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                                                >
+                                                    Lock Permanen (SPK Released)
+                                                </button>
+                                            @else
                                                 <form
                                                     method="POST"
-                                                    action="{{ route('transaksi.sales-orders.reject-to-draft', $so) }}"
-                                                    onsubmit="return confirm('Kembalikan SO {{ $so->so_number }} ke Draft untuk revisi?')"
+                                                    action="{{ route('transaksi.sales-orders.unlock', $so) }}"
+                                                    onsubmit="return confirm('Buka kunci Sales Order {{ $so->so_number }} kembali menjadi Draft?')"
                                                     class="inline"
                                                 >
                                                     @csrf
                                                     <button
                                                         type="submit"
-                                                        class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                                        class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 cursor-pointer"
                                                     >
-                                                        Revisi
+                                                        Buka Kunci (Unlock)
                                                     </button>
                                                 </form>
                                             @endif
-                                        @elseif ($so->status === 'locked' && $permissions['lock'])
-                                            <form
-                                                method="POST"
-                                                action="{{ route('transaksi.sales-orders.unlock', $so) }}"
-                                                onsubmit="return confirm('Buka kunci Sales Order {{ $so->so_number }} kembali menjadi Draft?')"
-                                                class="inline"
-                                            >
-                                                @csrf
-                                                <button
-                                                    type="submit"
-                                                    class="px-2.5 py-1 rounded-lg text-xs font-medium text-amber-700 hover:bg-amber-50 cursor-pointer"
-                                                >
-                                                    Buka Kunci
-                                                </button>
-                                            </form>
                                         @endif
                                     </div>
                                 </td>
